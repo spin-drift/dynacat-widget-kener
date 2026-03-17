@@ -1,0 +1,450 @@
+# ============================================================================
+# Kener Status Widget for Glance / Dynacat
+# ============================================================================
+#
+# A self-contained status page widget for Kener (https://kener.ing).
+# Displays maintenance windows, active incidents with updates, and monitor
+# health in either summary or list mode.
+#
+# All API requests are made in-template via newRequest so auth is set once.
+# No subrequests, no YAML anchors — just paste this widget into your config.
+#
+# OPTIONS (under `options:`):
+#   base-url        (required)  Kener instance URL, no trailing slash
+#   api-key         (required)  Kener API key (starts with kener_)
+#   show-health     (optional)  Whether to show monitor health. Default: true
+#   show-maint      (optional)  Whether to show maintenance alerts. Default: true
+#   show-incidents  (optional)  Whether to show incidents. Default: true
+#   timezone        (optional)  UTC offset, e.g. "-04" for EDT. Default: "+00"
+#   time-format     (optional)  "relative" or "absolute". Default: "absolute"
+#   monitor-mode    (optional)  "summary" or "list". Default: "summary"
+#   monitor-range   (optional)  Minutes of lookback for monitor history. Default: 30
+#   collapse-after  (optional)  Items before "show more" in list mode. Default: 20
+#   exclude-groups  (optional)  Hide GROUP-type monitors. Default: true
+#   show-resolved   (optional)  Show resolved incidents. Default: false
+#
+# ============================================================================
+
+- type: custom-api
+  hide-header: false
+  frameless: false
+  title: Status
+  update-interval: 1m
+  title-url: https://status.badkitty.zone
+  cache: 5m
+  options:
+    base-url: https://status.badkitty.zone
+    api-key: ${KENER_API_KEY}
+    show-health: true # hide health
+    show-maint: true # hide maintenance
+    show-incidents: true # hide incidents
+    timezone: "-04"
+    time-format: absolute # "relative" or "absolute"
+    monitor-mode: summary # "summary" or "list"
+    monitor-range: 10 # minutes of lookback for "had issues recently"
+    collapse-after: 20 # list mode: items before "show more"
+    exclude-groups: true # hide GROUP-type monitors
+    show-resolved: false # hide resolved incidents
+    show-headers: false # hide health/alerts headers
+
+  template: |
+    {{/* ================================================================ */}}
+    {{/* OPTIONS                                                          */}}
+    {{/* ================================================================ */}}
+    {{ $baseUrl := .Options.StringOr "base-url" "" }}
+    {{ $apiKey := .Options.StringOr "api-key" "" }}
+    {{ $tzOffset := .Options.StringOr "timezone" "+00" }}
+    {{ $tzTime := (printf "2006-01-02T15:04:05%s:00" $tzOffset) | parseTime "rfc3339" }}
+    {{ $timezone := $tzTime.Location }}
+    {{ $showHealth := .Options.BoolOr "show-health" true }}
+    {{ $showMaint := .Options.BoolOr "show-maint" true }}
+    {{ $showIncidents := .Options.BoolOr "show-incidents" true }}
+    {{ $timeFormat := .Options.StringOr "time-format" "absolute" }}
+    {{ $monitorMode := .Options.StringOr "monitor-mode" "summary" }}
+    {{ $monitorRange := .Options.IntOr "monitor-range" 30 }}
+    {{ $collapseAfter := .Options.IntOr "collapse-after" 20 }}
+    {{ $excludeGroups := .Options.BoolOr "exclude-groups" true }}
+    {{ $showResolved := .Options.BoolOr "show-resolved" false }}
+    {{ $showHeaders := .Options.BoolOr "show-headers" true }}
+
+    {{ $auth := concat "Bearer " $apiKey }}
+    {{ $nowUnix := now.Unix }}
+
+    {{/* ================================================================ */}}
+    {{/* ERROR CHECK                                                      */}}
+    {{/* ================================================================ */}}
+    {{ if or (eq $baseUrl "") (eq $apiKey "") }}
+      <div class="widget-error-header">
+        <div class="color-negative size-title-dynamic">ERROR</div>
+      </div>
+      <p>Missing required option: <code>base-url</code> and/or <code>api-key</code></p>
+    {{ else }}
+
+    {{/* ================================================================ */}}
+    {{/* FETCH ALL DATA                                                   */}}
+    {{/* ================================================================ */}}
+    {{ $incidentsResp := newRequest (concat $baseUrl "/api/v4/incidents")
+      | withHeader "Authorization" $auth
+      | getResponse }}
+
+    {{ $maintResp := newRequest (concat $baseUrl "/api/v4/maintenances/events")
+      | withHeader "Authorization" $auth
+      | getResponse }}
+
+    {{ $monsResp := "" }}
+    {{ if $showHealth }}
+      {{ $monsResp = newRequest (concat $baseUrl "/api/v4/monitors")
+        | withHeader "Authorization" $auth
+        | getResponse }}
+    {{ end }}
+
+    <style>
+      :root { --color-warning: hsl(11deg, 59%, 67%); }
+      .color-warning { color: var(--color-warning); }
+      .kener-maint-block { margin-bottom: 14px; }
+      .kener-incident-block { margin-bottom: 14px; }
+      .kener-comment { padding-left: 20px; border-left: 2px solid var(--color-separator); margin-left: 7px; }
+      .kener-maint-block .kener-comment { padding-top: 0; }
+      /*.kener-section-label { margin-top: 16px; margin-bottom: 8px; letter-spacing: 0.05em; text-transform: uppercase; }*/
+      .kener-monitor-row { padding: 3px 0; }
+    </style>
+
+    {{/* ================================================================ */}}
+    {{/* SECTION 3: MONITORS                                              */}}
+    {{/* ================================================================ */}}
+
+    {{ if $showHealth }}
+      {{ if $showHeaders }}
+        <div class="kener-section-label size-h4 margin-bottom-3 color-subdue">HEALTH</div>
+      {{ end }}
+
+      {{ $dataEndTs := now.Unix }}
+      {{ $dataStartTs := (offsetNow (printf "-%dm" $monitorRange)).Unix }}
+
+      {{ if eq $monsResp.Response.StatusCode 200 }}
+
+        {{ if eq $monitorMode "list" }}
+          {{/* ============================================================ */}}
+          {{/* LIST MODE: one row per monitor with dot + latency            */}}
+          {{/* ============================================================ */}}
+          <div class="list collapsible-container" data-collapse-after="{{ $collapseAfter }}">
+            {{ range $monsResp.JSON.Array "monitors" }}
+              {{ $mType := .String "monitor_type" }}
+              {{ $tag := .String "tag" }}
+              {{ $name := .String "name" }}
+              {{ $mStatus := .String "status" }}
+              {{ $isHidden := .String "is_hidden" }}
+
+              {{ if and (ne $isHidden "YES") (or (not $excludeGroups) (ne $mType "GROUP")) (eq $mStatus "ACTIVE") }}
+
+                {{ $dataResp := newRequest (printf "%s/api/v4/monitors/%s/data?start_ts=%d&end_ts=%d" $baseUrl $tag $dataStartTs $dataEndTs)
+                  | withHeader "Authorization" $auth
+                  | getResponse }}
+
+                <div class="kener-monitor-row flex items-center gap-12">
+                  <a class="size-title-dynamic text-truncate block grow"
+                    href="{{ $baseUrl }}/monitor-{{ $tag }}"
+                    target="_blank" rel="noreferrer">
+                    {{ $name }}
+                  </a>
+                  {{ if eq $dataResp.Response.StatusCode 200 }}
+                    {{ $dataPoints := $dataResp.JSON.Array "data" }}
+                    {{ if gt (len $dataPoints) 0 }}
+                      {{ $latest := index $dataPoints (sub (len $dataPoints) 1) }}
+                      {{ $latency := $latest.Float "latency" }}
+                      {{ $status := $latest.String "status" }}
+                      {{ if and (ne $status "UNKNOWN") (ne $status "DOWN") (gt $latency 0.0) }}
+                        <div class="color-subdue" style="font-size: 0.85em; white-space: nowrap;">{{ printf "%.0f" $latency }}ms</div>
+                      {{ end }}
+                      <div style="flex-shrink: 0; display: flex; align-items: center;">
+                        {{ if eq $status "UP" }}
+                          <svg width="16" height="16" fill="var(--color-positive)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z" clip-rule="evenodd"/></svg>
+                        {{ else if eq $status "DEGRADED" }}
+                          <svg width="16" height="16" fill="var(--color-warning, hsl(11deg, 59%, 67%))" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/></svg>
+                        {{ else if eq $status "DOWN" }}
+                          <svg width="16" height="16" fill="var(--color-negative)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM8.28 7.22a.75.75 0 0 0-1.06 1.06L8.94 10l-1.72 1.72a.75.75 0 1 0 1.06 1.06L10 11.06l1.72 1.72a.75.75 0 1 0 1.06-1.06L11.06 10l1.72-1.72a.75.75 0 0 0-1.06-1.06L10 8.94 8.28 7.22Z" clip-rule="evenodd"/></svg>
+                        {{ else if eq $status "MAINTENANCE" }}
+                          <svg width="16" height="16" fill="var(--color-text-highlight)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M11.49 3.17c-.38-1.56-2.6-1.56-2.98 0a1.532 1.532 0 01-2.286.948c-1.372-.836-2.942.734-2.106 2.106.54.886.061 2.042-.947 2.287-1.561.379-1.561 2.6 0 2.978a1.532 1.532 0 01.947 2.287c-.836 1.372.734 2.942 2.106 2.106a1.532 1.532 0 012.287.947c.379 1.561 2.6 1.561 2.978 0a1.533 1.533 0 012.287-.947c1.372.836 2.942-.734 2.106-2.106a1.533 1.533 0 01.947-2.287c1.561-.379 1.561-2.6 0-2.978a1.532 1.532 0 01-.947-2.287c.836-1.372-.734-2.942-2.106-2.106a1.532 1.532 0 01-2.287-.947zM10 13a3 3 0 100-6 3 3 0 000 6z" clip-rule="evenodd"/></svg>
+                        {{ else }}
+                          <svg width="16" height="16" fill="var(--color-text-subdue)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/></svg>
+                        {{ end }}
+                      </div>
+                    {{ else }}
+                      <div style="flex-shrink: 0; display: flex; align-items: center;">
+                        <svg width="16" height="16" fill="var(--color-text-subdue)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/></svg>
+                      </div>
+                    {{ end }}
+                  {{ else }}
+                    <div style="flex-shrink: 0; display: flex; align-items: center;">
+                      <svg width="16" height="16" fill="var(--color-text-subdue)" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/></svg>
+                    </div>
+                  {{ end }}
+                </div>
+              {{ end }}
+            {{ end }}
+          </div>
+
+        {{ else }}
+          {{/* ============================================================ */}}
+          {{/* SUMMARY MODE: single sentence with icon                      */}}
+          {{/* ============================================================ */}}
+          {{ $isDown := false }}
+          {{ $isDegraded := false }}
+          {{ $wasBad := false }}
+          {{ $downNames := "" }}
+          {{ $degradedNames := "" }}
+          {{ $wasBadNames := "" }}
+
+          {{ range $monsResp.JSON.Array "monitors" }}
+            {{ $mType := .String "monitor_type" }}
+            {{ $tag := .String "tag" }}
+            {{ $name := .String "name" }}
+            {{ $mStatus := .String "status" }}
+            {{ $isHidden := .String "is_hidden" }}
+
+            {{ if and (ne $isHidden "YES") (or (not $excludeGroups) (ne $mType "GROUP")) (eq $mStatus "ACTIVE") }}
+
+              {{ $dataResp := newRequest (printf "%s/api/v4/monitors/%s/data?start_ts=%d&end_ts=%d" $baseUrl $tag $dataStartTs $dataEndTs)
+                | withHeader "Authorization" $auth
+                | getResponse }}
+
+              {{ if eq $dataResp.Response.StatusCode 200 }}
+                {{ $dataPoints := $dataResp.JSON.Array "data" }}
+                {{ if gt (len $dataPoints) 0 }}
+                  {{ $latest := index $dataPoints (sub (len $dataPoints) 1) }}
+                  {{ $latestStatus := $latest.String "status" }}
+
+                  {{/* Current state */}}
+                  {{ if eq $latestStatus "DOWN" }}
+                    {{ $isDown = true }}
+                    {{ if ne $downNames "" }}{{ $downNames = concat $downNames ", " }}{{ end }}
+                    {{ $downNames = concat $downNames $name }}
+                  {{ else if eq $latestStatus "DEGRADED" }}
+                    {{ $isDegraded = true }}
+                    {{ if ne $degradedNames "" }}{{ $degradedNames = concat $degradedNames ", " }}{{ end }}
+                    {{ $degradedNames = concat $degradedNames $name }}
+                  {{ end }}
+
+                  {{/* Historical: anything bad in the window while currently OK? */}}
+                  {{ if and (ne $latestStatus "DOWN") (ne $latestStatus "DEGRADED") }}
+                    {{ $hadIssue := false }}
+                    {{ range $dataPoints }}
+                      {{ if or (eq (.String "status") "DOWN") (eq (.String "status") "DEGRADED") }}
+                        {{ $hadIssue = true }}
+                      {{ end }}
+                    {{ end }}
+                    {{ if $hadIssue }}
+                      {{ $wasBad = true }}
+                      {{ if ne $wasBadNames "" }}{{ $wasBadNames = concat $wasBadNames ", " }}{{ end }}
+                      {{ $wasBadNames = concat $wasBadNames $name }}
+                    {{ end }}
+                  {{ end }}
+                {{ end }}
+              {{ end }}
+            {{ end }}
+          {{ end }}
+
+          {{/* Render the summary line */}}
+          <div class="flex items-center gap-12 size-title-dynamic margin-bottom-3">
+            {{ if $isDown }}
+              <svg width="16" height="16" fill="var(--color-negative)" viewBox="0 0 20 20">
+                <path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM8.28 7.22a.75.75 0 0 0-1.06 1.06L8.94 10l-1.72 1.72a.75.75 0 1 0 1.06 1.06L10 11.06l1.72 1.72a.75.75 0 1 0 1.06-1.06L11.06 10l1.72-1.72a.75.75 0 0 0-1.06-1.06L10 8.94 8.28 7.22Z" clip-rule="evenodd" />
+              </svg>
+              <span class="color-negative">Having issues with {{ $downNames }}</span>
+
+            {{ else if $isDegraded }}
+              <svg width="16" height="16" fill="var(--color-warning, hsl(11deg, 59%, 67%))" viewBox="0 0 20 20">
+                <path fill-rule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 5Zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clip-rule="evenodd" />
+              </svg>
+              <span style="color: var(--color-warning, hsl(11deg, 59%, 67%));">Issues with {{ $degradedNames }}</span>
+
+            {{ else if $wasBad }}
+              <svg width="16" height="16" fill="var(--color-positive)" viewBox="0 0 20 20">
+                <path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z" clip-rule="evenodd" />
+              </svg>
+              <span class="color-positive">Had issues with {{ $wasBadNames }}, but we're good now</span>
+
+            {{ else }}
+              <svg width="16" height="16" fill="var(--color-positive)" viewBox="0 0 20 20">
+                <path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z" clip-rule="evenodd" />
+              </svg>
+              <span class="color-positive">All systems chillin'</span>
+            {{ end }}
+          </div>
+        {{ end }}
+
+      {{ else }}
+        <p class="color-negative">Failed to load monitors ({{ $monsResp.Response.StatusCode }})</p>
+      {{ end }}
+    {{ end }}{{/* end showHealth */}}
+
+    {{/* ================================================================ */}}
+    {{/* SETUP AND HEADING                                                */}}
+    {{/* ================================================================ */}}
+
+    {{ $hasMaint := false }}
+    {{ if $showMaint }}
+      {{ if eq $maintResp.Response.StatusCode 200 }}
+        {{ range $maintResp.JSON.Array "events" }}
+          {{ if and (ne (.String "event_status") "COMPLETED") (eq (.String "maintenance_status") "ACTIVE") }}
+            {{ $hasMaint = true }}
+          {{ end }}
+        {{ end }}
+      {{ end }}
+    {{ end }}
+
+    {{ $hasIncidents := false }}
+    {{ if $showIncidents }}
+      {{ if eq $incidentsResp.Response.StatusCode 200 }}
+        {{ range $incidentsResp.JSON.Array "incidents" }}
+          {{ if or $showResolved (ne (.String "state") "RESOLVED") }}
+            {{ $hasIncidents = true }}
+          {{ end }}
+        {{ end }}
+      {{ end }}
+    {{ end }}
+
+    {{ if $showHeaders }}
+      {{ if or $hasMaint $hasIncidents }}
+        <div class="kener-section-label size-h4 margin-top-7 margin-bottom-3 color-subdue">ALERTS</div>
+      {{ end }}
+    {{ end }}
+
+    {{/* ================================================================ */}}
+    {{/* SECTION 1: MAINTENANCE                                           */}}
+    {{/* ================================================================ */}}
+
+    {{ if and $showMaint $hasMaint }}
+      {{ range $maintResp.JSON.Array "events" }}
+        {{ if and (ne (.String "event_status") "COMPLETED") (eq (.String "maintenance_status") "ACTIVE") }}
+          {{ $startTs := .Int "event_start_date_time" }}
+          {{ $endTs := .Int "event_end_date_time" }}
+          {{ $title := .String "maintenance_title" }}
+          {{ $desc := .String "maintenance_description" }}
+          {{ $isFuture := gt $startTs $nowUnix }}
+          {{ $isOngoing := and (le $startTs $nowUnix) (gt $endTs $nowUnix) }}
+
+          <div class="kener-maint-block margin-top-10">
+            {{/* Header: icon + UPCOMING/ONGOING MAINTENANCE */}}
+            <div class="flex items-center gap-12">
+              <svg width="16" height="16" fill="var(--color-text-highlight)" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
+                <path fill-rule="evenodd" d="M11.49 3.17c-.38-1.56-2.6-1.56-2.98 0a1.532 1.532 0 01-2.286.948c-1.372-.836-2.942.734-2.106 2.106.54.886.061 2.042-.947 2.287-1.561.379-1.561 2.6 0 2.978a1.532 1.532 0 01.947 2.287c-.836 1.372.734 2.942 2.106 2.106a1.532 1.532 0 012.287.947c.379 1.561 2.6 1.561 2.978 0a1.533 1.533 0 012.287-.947c1.372.836 2.942-.734 2.106-2.106a1.533 1.533 0 01.947-2.287c1.561-.379 1.561-2.6 0-2.978a1.532 1.532 0 01-.947-2.287c.836-1.372-.734-2.942-2.106-2.106a1.532 1.532 0 01-2.287-.947zM10 13a3 3 0 100-6 3 3 0 000 6z" clip-rule="evenodd"/>
+              </svg>
+              <span class="size-title-dynamic color-paragraph weight-bold">
+                {{ if $isFuture }}UPCOMING {{ end }}MAINTENANCE
+              </span>
+            </div>
+
+            {{/* Comment block with left border */}}
+            <div class="kener-comment margin-top-3">
+
+              {{/* Time line */}}
+                {{ if eq $timeFormat "relative" }}
+                  {{ if $isFuture }}
+                    Starts <span {{ printf "%d" $startTs | parseTime "unix" | toRelativeTime }}></span>
+                  {{ else if $isOngoing }}
+                    Started <span {{ printf "%d" $startTs | parseTime "unix" | toRelativeTime }}></span>
+                  {{ end }}
+                  {{ if gt $endTs 0 }}
+                    &bull; Ends <span {{ printf "%d" $endTs | parseTime "unix" | toRelativeTime }}></span>
+                  {{ end }}
+                {{ else }}
+                  {{ if $isFuture }}
+                    {{ (printf "%d" $startTs | parseTime "unix").In $timezone | formatTime "Jan 2" }}, {{ (printf "%d" $startTs | parseTime "unix").In $timezone | formatTime "3:04pm" }}
+                  {{ end }}
+                  {{ if gt $endTs 0 }}
+                     {{ if not $isFuture }}
+                       Ends in
+                     {{ else }}
+                       &ndash;
+                     {{ end }}
+                     {{ (printf "%d" $endTs | parseTime "unix").In $timezone | formatTime "Jan 2" }}, {{ (printf "%d" $endTs | parseTime "unix").In $timezone | formatTime "3:04pm" }}
+                  {{ end }}
+                {{ end }}
+
+              {{/* Title + description */}}
+              {{ if ne $title "" }}
+                <div class="color-primary size-title-dynamic margin-top-3">{{ $title }}</div>
+              {{ end }}
+              {{ if ne $desc "" }}
+                <div class="color-paragraph">{{ $desc }}</div>
+              {{ end }}
+            </div>
+          </div>
+        {{ end }}
+      {{ end }}
+    {{ end }}
+
+    {{/* ================================================================ */}}
+    {{/* SECTION 2: INCIDENTS                                             */}}
+    {{/* ================================================================ */}}
+
+    {{ if and $showIncidents $hasIncidents }}
+        {{ range $incidentsResp.JSON.Array "incidents" }}
+          {{ $state := .String "state" }}
+          {{ if or $showResolved (ne $state "RESOLVED") }}
+            {{ $incId := .Int "id" }}
+            {{ $title := .String "title" }}
+
+            <div class="kener-incident-block">
+              {{/* Incident header: icon + title */}}
+              <div class="flex items-center gap-12">
+                {{ if eq $state "RESOLVED" }}
+                  <svg width="16" height="16" fill="var(--color-positive)" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
+                    <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z" clip-rule="evenodd"/>
+                  </svg>
+                {{ else }}
+                  <svg width="16" height="16" fill="var(--color-negative)" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
+                    <path fill-rule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd"/>
+                  </svg>
+                {{ end }}
+                <span class="size-title-dynamic weight-bold {{ if eq $state "RESOLVED" }}color-positive{{ else }}color-negative{{ end }}">
+                  {{ $title }}
+                </span>
+              </div>
+
+              {{/* Affected monitors */}}
+              {{ $monitors := .Array "monitors" }}
+              {{ if gt (len $monitors) 0 }}
+                <div class="color-subdue" style="padding-left: 4px;">
+                  {{ range $mi, $mon := $monitors }}{{ if gt $mi 0 }}, {{ end }}{{ $monTag := $mon.String "monitor_tag" }}{{ $monName := $monTag }}{{ if ne $monsResp "" }}{{ if eq $monsResp.Response.StatusCode 200 }}{{ range $monsResp.JSON.Array "monitors" }}{{ if eq (.String "tag") $monTag }}{{ $monName = .String "name" }}{{ end }}{{ end }}{{ end }}{{ end }}{{ $monName }}{{ end }}
+                </div>
+              {{ end }}
+
+              {{/* Fetch + render comments (updates) */}}
+              {{ $commentsResp := newRequest (printf "%s/api/v4/incidents/%d/comments" $baseUrl $incId)
+                | withHeader "Authorization" $auth
+                | getResponse }}
+
+              {{ if eq $commentsResp.Response.StatusCode 200 }}
+                {{ $comments := $commentsResp.JSON.Array "comments" }}
+                {{ if gt (len $comments) 0 }}
+                  {{ range $comments }}
+                    {{ $commentState := .String "state" }}
+                    {{ $commentTs := .Int "timestamp" }}
+                    {{ $commentText := .String "comment" }}
+
+                    <div class="kener-comment">
+                      <ul class="list-horizontal-text">
+                        <li>{{ $commentState }}</li>
+                        <li class="color-text-base-muted">
+                          {{ if eq $timeFormat "relative" }}
+                            <span {{ printf "%d" $commentTs | parseTime "unix" | toRelativeTime }}></span>
+                          {{ else }}
+                            {{ (printf "%d" $commentTs | parseTime "unix").In $timezone | formatTime "Jan 2, 3:04pm" }}
+                          {{ end }}
+                        </li>
+                      </ul>
+                      {{ if ne $commentText "" }}
+                        <div class="color-paragraph margin-top-3">{{ $commentText }}</div>
+                      {{ end }}
+                    </div>
+                  {{ end }}
+                {{ end }}
+              {{ end }}
+            </div>
+          {{ end }}
+        {{ end }}
+      {{ end }}
+
+    {{ end }}{{/* end base-url/api-key check */}}
